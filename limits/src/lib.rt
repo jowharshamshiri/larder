@@ -1,0 +1,70 @@
+// Copyright 2026 The larder contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A crate that proves of itself that it does nothing but allocate (`specs/Allows.antt`), and calls all of larder. Its proof
+//! fails if larder does not say the same of its own functions.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use larder::{ENTRY_COST, FIELD_COST, Lookup, MAX_FIELDS, MAX_NAMES, Policy, Request, Response, Store, Verdict};
+
+/// A cache by the rules alone, whose caller keeps the bodies.
+pub fn rules(request: &Request<'_>, response: &Response<'_>, now: u64) -> Option<(u64, u64, Vec<(Vec<u8>, Vec<u8>)>)> {
+    if response.fields().len() > MAX_FIELDS || request.fields().len() > MAX_NAMES || request.method().len() == 0 {
+        return None;
+    }
+    let mut policy = Policy::new(request, response, now, now)?;
+    let not_modified = Response::new(304, response.reason(), response.fields());
+    if !policy.selects(request) || policy.status() != response.status() || !policy.freshen(request, &not_modified, now, now) {
+        return None;
+    }
+    if policy.fields().len() == 0 || policy.verdict(request, now) == Verdict::MustValidate {
+        return None;
+    }
+    Some((policy.lifetime(), policy.age(now), policy.conditions()))
+}
+
+/// A fetch through a store: what is served, if nothing has to be asked of the server.
+pub fn serve(store: &mut Store, key: &[u8], request: &Request<'_>, now: u64) -> Option<(u16, Vec<u8>, usize)> {
+    match store.lookup(key, request, now) {
+        Lookup::Found { verdict, stored } => {
+            if verdict != Verdict::Fresh && !request.only_if_cached() {
+                return None;
+            }
+            let mut size = 0usize;
+            for (name, value) in stored.fields() {
+                size = size.saturating_add(name.len()).saturating_add(value.len());
+            }
+            let mut out: Vec<u8> = Vec::new();
+            out.extend_from_slice(stored.reason());
+            out.extend_from_slice(stored.body());
+            Some((stored.status(), out, size.saturating_add(stored.policy().conditions().len())))
+        }
+        Lookup::Miss => None,
+    }
+}
+
+pub fn answered(store: &mut Store, key: &[u8], request: &Request<'_>, response: &Response<'_>, now: u64) -> bool {
+    if store.limit() < ENTRY_COST + FIELD_COST {
+        store.clear();
+        store.invalidate(key);
+        return false;
+    }
+    if response.status() == 304 {
+        return store.freshen(key, request, response, now, now).is_some();
+    }
+    store.store(key, request, response, b"", now, now)
+}
+
+/// Whatever is done to a store, it holds no more than the limit it was made with.
+pub fn bounded(key: &[u8], request: &Request<'_>, response: &Response<'_>, body: &[u8], now: u64) -> usize
+    ensures { result ≤ 1000 }
+{
+    let mut store = Store::new(1000);
+    store.store(key, request, response, body, now, now);
+    store.freshen(key, request, response, now, now);
+    store.lookup(key, request, now);
+    store.invalidate(key);
+    store.bytes()
+}
