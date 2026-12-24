@@ -6,7 +6,7 @@
 | `rack.toml` | The can's manifest. `rack lock` writes `MODULE.bazel` and `BUILD.bazel` from it |
 | `src/`, `specs/`, `proofs/` | The can's source, what its contracts say, and their proofs |
 | `limits/` | A crate that proves that it only allocates, and calls every public function of larder |
-| `tools/` | `bazel.sh`, which builds `limits/` from this repository, and `mutants.sh`, which breaks the can in many places and checks that the test named for each fails |
+| `tools/` | `bazel.sh`, which builds `limits/` from this repository with the cans of `rack.lock`, and `mutants.sh`, which breaks the can in many places and checks that the test named for each fails |
 
 You need rack, the project tool of RattleRack, and its toolchain 0.3.58. Before a change is done:
 

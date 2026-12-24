@@ -3,3 +3,5 @@ bazel-*
 MODULE.bazel.lock
 .rack/
 rack.lock
+# The cans of rack.lock, which tools/bazel.sh unpacks.
+tools/.cans/
