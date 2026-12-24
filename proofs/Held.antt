@@ -1,0 +1,30 @@
+-- Copyright 2026 The larder contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the entries of a store cost, when one is added or leaves.
+
+from Rattle.larder.specs.Costs use held
+from Rattle.larder.types use store-Entry
+from RattleGenerated.Prelude use List, Some, [], drop, length, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌≡◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.List use elements, get_elem?, lengths
+
+pub held_append : (xs ys : List store-Entry) → held (xs ++ ys) ≡ held xs + held ys
+held_append [] _ = grind
+held_append (x ∷ xs) ys = grind (held_append xs ys)
+
+-- One entry and the others.
+pub held_without :
+    (entries : List store-Entry) (at : ℕ) (entry : store-Entry) → get_elem? entries at ≡ Some entry
+      → held entries ≡ entry.cost + held (take at entries ++ drop (at + 1) entries)
+held_without [] _ _ is = grind (is)
+held_without (x ∷ xs) zero entry is = grind (is)
+held_without (x ∷ xs) (suc at) entry is = grind (is, held_without xs at entry)
+
+-- The last entry and the others.
+pub held_last :
+    (entries : List store-Entry) (entry : store-Entry) → get_elem? entries (length entries - 1) ≡ Some entry
+      → held entries ≡ entry.cost + held (take (length entries - 1) entries)
+held_last [] _ is = grind (is)
+held_last (x ∷ []) _ is = grind (is)
+held_last (x ∷ y ∷ rest) entry is = grind (is, held_last (y ∷ rest) entry)

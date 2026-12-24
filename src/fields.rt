@@ -1,0 +1,316 @@
+// Copyright 2026 The larder contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Requests, responses and what their header fields say.
+
+/// Header fields in their order: each a name, in any case, and a value. The caller lends the bytes.
+pub type Fields<'a> = &'a [(&'a [u8], &'a [u8])];
+
+/// A field that is kept: its name and its value.
+pub type Field = (Vec<u8>, Vec<u8>);
+
+/// A cache directive: its name in lowercase, and its argument without quotes.
+pub type Directive = (Vec<u8>, Option<Vec<u8>>);
+
+/// The most seconds that a header can say: a larger number counts as this one (RFC 9111, section 1.2.2).
+const MAX_SECONDS: u64 = 2147483648;
+
+/// A request: its method, as it is sent, and its header fields.
+#[derive(Clone, Copy)]
+pub struct Request<'a> {
+    method: &'a [u8],
+    fields: Fields<'a>,
+}
+
+impl<'a> Request<'a> {
+    pub fn new(method: &'a [u8], fields: Fields<'a>) -> Request<'a> {
+        Request { method, fields }
+    }
+
+    pub fn method(&self) -> &'a [u8] {
+        self.method
+    }
+
+    pub fn fields(&self) -> Fields<'a> {
+        self.fields
+    }
+
+    /// Whether it asks for what is stored and nothing else (section 5.2.1.7). If nothing fit is, its answer is a 504.
+    pub fn only_if_cached(&self) -> bool {
+        has(&lent_directives(self.fields), b"only-if-cached")
+    }
+
+    /// Whether its method is one that RFC 9110 calls safe: such a request changes nothing.
+    pub(crate) fn is_safe(&self) -> bool {
+        self.method == b"GET" || self.method == b"HEAD" || self.method == b"OPTIONS" || self.method == b"TRACE"
+    }
+}
+
+/// The head of a response: its status, its reason phrase and its header fields.
+#[derive(Clone, Copy)]
+pub struct Response<'a> {
+    status: u16,
+    reason: &'a [u8],
+    fields: Fields<'a>,
+}
+
+impl<'a> Response<'a> {
+    pub fn new(status: u16, reason: &'a [u8], fields: Fields<'a>) -> Response<'a> {
+        Response { status, reason, fields }
+    }
+
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn reason(&self) -> &'a [u8] {
+        self.reason
+    }
+
+    pub fn fields(&self) -> Fields<'a> {
+        self.fields
+    }
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+/// Whether two names are the same but for the case of their letters.
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if lower(a[i]) != lower(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn copy(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(s);
+    out
+}
+
+/// The values of the fields named `name`, joined by ", ", if there are any (RFC 9110, section 5.3).
+pub fn lent_value(fields: Fields<'_>, name: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Option<Vec<u8>> = None;
+    for field in fields {
+        if same(field.0, name) {
+            out = Some(joined(out, field.1));
+        }
+    }
+    out
+}
+
+/// The same of fields that are kept.
+pub fn value(fields: &[Field], name: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Option<Vec<u8>> = None;
+    for field in fields {
+        if same(&field.0, name) {
+            out = Some(joined(out, &field.1));
+        }
+    }
+    out
+}
+
+fn joined(before: Option<Vec<u8>>, value: &[u8]) -> Vec<u8> {
+    match before {
+        None => copy(value),
+        Some(mut out) => {
+            out.extend_from_slice(b", ");
+            out.extend_from_slice(value);
+            out
+        }
+    }
+}
+
+fn is_space(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+fn content_start(s: &[u8]) -> usize
+    ensures { result ≤ length s.now }
+{
+    for i in 0..s.len() {
+        if !is_space(s[i]) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+fn content_end(s: &[u8], start: usize) -> usize
+    requires { start ≤ length s.now }
+    ensures { start ≤ result × result ≤ length s.now }
+{
+    for k in 0..s.len() - start {
+        let i = s.len() - 1 - k;
+        if !is_space(s[i]) {
+            return i + 1;
+        }
+    }
+    start
+}
+
+/// `s` without the spaces and tabs around it.
+pub fn trim(s: &[u8]) -> Vec<u8> {
+    let start = content_start(s);
+    let end = content_end(s, start);
+    copy(&s[start..end])
+}
+
+/// The parts of a list between its commas, without the spaces around them and without the empty ones. A comma in a
+/// quoted string is no separator.
+pub fn list(s: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut is_quoted = false;
+    let mut is_escaped = false;
+    for &b in s {
+        if b == b',' && !is_quoted {
+            let part = trim(&current);
+            if part.len() > 0 {
+                out.push(part);
+            }
+            current = Vec::new();
+            continue;
+        }
+        current.push(b);
+        if is_escaped {
+            is_escaped = false;
+        } else if is_quoted && b == b'\\' {
+            is_escaped = true;
+        } else if b == b'"' {
+            is_quoted = !is_quoted;
+        }
+    }
+    let part = trim(&current);
+    if part.len() > 0 {
+        out.push(part);
+    }
+    out
+}
+
+/// The directives of a request's Cache-Control (section 5.2).
+pub fn lent_directives(fields: Fields<'_>) -> Vec<Directive> {
+    match lent_value(fields, b"Cache-Control") {
+        Some(text) => parsed(&text),
+        None => Vec::new(),
+    }
+}
+
+/// The directives of a kept response's Cache-Control (section 5.2).
+pub fn directives(fields: &[Field]) -> Vec<Directive> {
+    match value(fields, b"Cache-Control") {
+        Some(text) => parsed(&text),
+        None => Vec::new(),
+    }
+}
+
+fn parsed(text: &[u8]) -> Vec<Directive> {
+    let mut out: Vec<Directive> = Vec::new();
+    for part in &list(text) {
+        out.push(directive(part));
+    }
+    out
+}
+
+fn directive(part: &[u8]) -> Directive {
+    let mut name: Vec<u8> = Vec::new();
+    let mut argument: Option<Vec<u8>> = None;
+    for &b in part {
+        match &mut argument {
+            Some(text) => {
+                if b != b'"' {
+                    text.push(b);
+                }
+            }
+            None => {
+                if b == b'=' {
+                    argument = Some(Vec::new());
+                } else {
+                    name.push(lower(b));
+                }
+            }
+        }
+    }
+    match argument {
+        Some(text) => (trim(&name), Some(trim(&text))),
+        None => (trim(&name), None),
+    }
+}
+
+pub fn has(directives: &[Directive], name: &[u8]) -> bool {
+    for directive in directives {
+        if directive.0.as_slice() == name {
+            return true;
+        }
+    }
+    false
+}
+
+/// What the first directive of that name says in seconds: `None` if there is none, and `Some(None)` if its argument is
+/// missing or no number.
+pub fn seconds(directives: &[Directive], name: &[u8]) -> Option<Option<u64>> {
+    for directive in directives {
+        if directive.0.as_slice() == name {
+            return match &directive.1 {
+                Some(text) => Some(delta_seconds(text)),
+                None => Some(None),
+            };
+        }
+    }
+    None
+}
+
+/// A number of seconds (section 1.2.2).
+pub fn delta_seconds(text: &[u8]) -> Option<u64> {
+    if text.len() == 0 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &b in text {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        if value < MAX_SECONDS {
+            value = value * 10 + (b - b'0') as u64;
+        }
+    }
+    Some(if value > MAX_SECONDS { MAX_SECONDS } else { value })
+}
+
+/// An HTTP date (RFC 9110, section 5.6.7) in seconds since 1970. `None` if it is no date, or an earlier one.
+pub fn date(text: &[u8]) -> Option<u64> {
+    match almanac::Moment::parse_http(text) {
+        Ok(moment) => {
+            let seconds = moment.unix_seconds();
+            if seconds < 0 { None } else { Some(seconds as u64) }
+        }
+        Err(_) => None,
+    }
+}
+
+/// `value` in decimal digits.
+pub fn decimal(value: u64) -> Vec<u8> {
+    let mut rest = value;
+    let mut digits: Vec<u8> = Vec::new();
+    for _ in 0..20 {
+        digits.push(b'0' + (rest % 10) as u8);
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for k in 0..digits.len() {
+        out.push(digits[digits.len() - 1 - k]);
+    }
+    out
+}

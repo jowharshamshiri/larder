@@ -1,0 +1,29 @@
+-- Copyright 2026 The larder contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a store counts of its limit: the lengths of what an entry holds, and a fixed cost for the entry, for each field and for each
+-- name in Vary. The numbers are ENTRY_COST and FIELD_COST of src/store.rt.
+
+from Rattle.larder.types use policy-Policy, store-Entry
+from RattleGenerated.Prelude use List, None, Option, Some, [], length, ℕ, ◌+◌, ◌∷◌
+
+abbrev pub fields_cost : List (List ℕ × List ℕ) → ℕ
+fields_cost [] = 0
+fields_cost (field ∷ rest) = 64 + length field.0 + length field.1 + fields_cost rest
+
+abbrev pub value_cost : Option (List ℕ) → ℕ
+value_cost None = 0
+value_cost (Some value) = length value
+
+abbrev pub vary_cost : List (List ℕ × Option (List ℕ)) → ℕ
+vary_cost [] = 0
+vary_cost (name ∷ rest) = 64 + length name.0 + value_cost name.1 + vary_cost rest
+
+-- An entry's cost, of its key, policy, reason phrase and body.
+abbrev pub cost : List ℕ → policy-Policy → List ℕ → List ℕ → ℕ
+cost key policy reason body =
+  256 + length key + length reason + length body + fields_cost policy.fields + vary_cost policy.vary
+
+abbrev pub held : List store-Entry → ℕ
+held [] = 0
+held (entry ∷ rest) = entry.cost + held rest

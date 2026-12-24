@@ -1,0 +1,38 @@
+-- Copyright 2026 The larder contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.larder.crate.given use
+    store-impl-Store-find-given, store-make_room-given, store-price-given, store-without-given
+from Rattle.larder.specs.Costs use cost, fields_cost, held, vary_cost
+from RattleGenerated.Prelude use Some, length, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+
+abbrev pub store-impl-Store-find {𝓁} : store-impl-Store-find-given {𝓁, _}
+store-impl-Store-find = record {
+  loop-i = λ now. (j : ℕ) → now.found ≡ Some j → j < length now.self.now.entries;
+}
+
+-- What is kept so far and what is still to come cost no more than all did.
+abbrev pub store-without {𝓁} : store-without-given {𝓁, _}
+store-without = record {
+  loop-entry = λ now.
+    (now.bytes ≡ held now.kept) × (now.bytes + held now.entry-iterator ≤ held now.args.entries)
+      × (held now.args.entries < 2 ^ 64);
+}
+
+abbrev pub store-make_room {𝓁} : store-make_room-given {𝓁, _}
+store-make_room = record {
+  loop-left = λ now. now.left ≡ held now.entries.old;
+  loop-left-measure = λ now. length now.entries;
+}
+
+abbrev pub store-price {𝓁} : store-price-given {𝓁, _}
+store-price = record {
+  loop-field = λ now.
+    now.total + fields_cost now.field-iterator
+      ≡ 256 + length now.key.now + length now.reason.now + length now.body.now + fields_cost now.policy.now.fields;
+  loop-name = λ now.
+    now.total + vary_cost now.name-iterator ≡ cost now.key.now now.policy.now now.reason.now now.body.now;
+}

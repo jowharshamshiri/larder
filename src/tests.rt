@@ -1,0 +1,522 @@
+// Copyright 2026 The larder contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! RFC 9111's rules, each test named by its section, and the store's limit.
+
+use crate::fields::{Request, Response};
+use crate::policy::{MAX_FIELDS, MAX_NAMES, Policy, Verdict};
+use crate::store::{ENTRY_COST, FIELD_COST, Lookup, Store, Stored};
+
+// Sun, 06 Nov 1994 08:49:37 GMT, the example of RFC 9110, section 5.6.7.
+const T: u64 = 784111777;
+const DATE: &[u8] = b"Sun, 06 Nov 1994 08:49:37 GMT";
+const KEY: &[u8] = b"https://a.test/";
+
+type Field<'a> = (&'a [u8], &'a [u8]);
+
+fn control(value: &[u8]) -> [Field<'_>; 1] {
+    [(b"Cache-Control", value)]
+}
+
+#[partial]
+fn policy_of(status: u16, fields: &[Field<'_>]) -> Option<Policy> {
+    Policy::new(&Request::new(b"GET", &[]), &Response::new(status, b"", fields), T, T)
+}
+
+#[partial]
+fn is_stored(status: u16, fields: &[Field<'_>]) -> bool {
+    policy_of(status, fields).is_some()
+}
+
+#[partial]
+fn lifetime_of(status: u16, fields: &[Field<'_>]) -> u64 {
+    policy_of(status, fields).unwrap().lifetime()
+}
+
+/// The verdict on a GET with `asked` as its Cache-Control.
+#[partial]
+fn verdict_of(policy: &Policy, asked: &[u8], now: u64) -> Verdict {
+    policy.verdict(&Request::new(b"GET", &control(asked)), now)
+}
+
+#[partial]
+fn put(store: &mut Store, key: &[u8], fields: &[Field<'_>], body: &[u8]) -> bool {
+    store.store(key, &Request::new(b"GET", &[]), &Response::new(200, b"OK", fields), body, T, T)
+}
+
+#[partial]
+fn body_of(store: &mut Store, key: &[u8], fields: &[Field<'_>], now: u64) -> Option<Vec<u8>> {
+    match store.lookup(key, &Request::new(b"GET", fields), now) {
+        Lookup::Found { verdict: _, stored } => Some(stored.body().to_vec()),
+        Lookup::Miss => None,
+    }
+}
+
+#[partial]
+fn field_of(stored: &Stored<'_>, name: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for (its_name, value) in &stored.fields() {
+        if *its_name == name {
+            out.push(value.to_vec());
+        }
+    }
+    out
+}
+
+#[partial]
+#[test]
+fn section_3_only_a_final_whole_response_to_get_is_stored() {
+    let fresh = control(b"max-age=60");
+    assert!(is_stored(200, &fresh) && is_stored(599, &fresh));
+    for status in [100, 103, 199, 206, 304, 600] {
+        assert!(!is_stored(status, &fresh));
+    }
+    for method in [b"HEAD".as_slice(), b"POST", b"get", b""] {
+        assert!(Policy::new(&Request::new(method, &[]), &Response::new(200, b"", &fresh), T, T).is_none());
+    }
+}
+
+#[partial]
+#[test]
+fn section_3_a_response_needs_a_reason_to_be_stored() {
+    for status in [200, 203, 204, 300, 301, 308, 404, 405, 410, 414, 501] {
+        assert!(is_stored(status, &[]));
+    }
+    for status in [201, 302, 307, 400, 403, 500, 503] {
+        assert!(!is_stored(status, &[]));
+        assert!(is_stored(status, &control(b"max-age=1")) && is_stored(status, &control(b"public")));
+        assert!(is_stored(status, &control(b"private")) && is_stored(status, &[(b"expires", DATE)]));
+        // This is what a shared cache goes by.
+        assert!(!is_stored(status, &control(b"s-maxage=1")));
+    }
+}
+
+#[partial]
+#[test]
+fn section_3_1_fields_for_one_connection_are_not_stored() {
+    let fields: [Field<'_>; 13] = [
+        (b"Connection", b"close, X-Hop"), (b"x-hop", b"1"), (b"Keep-Alive", b"1"), (b"Proxy-Connection", b"1"), (b"TE", b"1"),
+        (b"Transfer-Encoding", b"chunked"), (b"Upgrade", b"1"), (b"Proxy-Authenticate", b"1"),
+        (b"Proxy-Authentication-Info", b"1"), (b"Proxy-Authorization", b"1"), (b"X-Kept", b"a"), (b"Set-Cookie", b"b"),
+        (b"X-Kept", b"c"),
+    ];
+    let policy = policy_of(200, &fields).unwrap();
+    assert!(policy.fields().len() == 3);
+    assert!(policy.fields()[0].0 == b"X-Kept" && policy.fields()[0].1 == b"a");
+    assert!(policy.fields()[1].0 == b"Set-Cookie" && policy.fields()[2].1 == b"c");
+}
+
+#[partial]
+#[test]
+fn section_3_2_a_304_replaces_fields_but_not_the_length() {
+    let old: [Field<'_>; 5] = [
+        (b"ETag", b"\"1\""), (b"Content-Length", b"4"), (b"X-A", b"old"), (b"X-B", b"stays"), (b"Age", b"50"),
+    ];
+    let mut policy = policy_of(200, &old).unwrap();
+    let new: [Field<'_>; 5] = [
+        (b"x-a", b"1"), (b"X-A", b"2"), (b"content-length", b"0"), (b"Cache-Control", b"max-age=9"), (b"Connection", b"close"),
+    ];
+    assert!(policy.freshen(&Request::new(b"GET", &[]), &Response::new(304, b"", &new), T + 100, T + 101));
+    let mut seen: Vec<u8> = Vec::new();
+    for (name, value) in policy.fields() {
+        seen.extend_from_slice(name);
+        seen.push(b'=');
+        seen.extend_from_slice(value);
+        seen.push(b';');
+    }
+    assert!(seen == b"ETag=\"1\";Content-Length=4;X-B=stays;x-a=1;X-A=2;Cache-Control=max-age=9;");
+    // The age counts from the 304: the second that it took, and the time since.
+    assert!(policy.lifetime() == 9 && policy.age(T + 101) == 1 && policy.age(T + 105) == 5);
+}
+
+#[partial]
+#[test]
+fn section_4_of_several_responses_the_latest_is_served() {
+    let mut store = Store::new(1 << 20);
+    let request: [Field<'_>; 2] = [(b"A", b"1"), (b"B", b"1")];
+    // Each varies by another field, so neither takes the place of the other when it is stored.
+    let late: [Field<'_>; 2] = [(b"Vary", b"A"), (b"Date", b"Sun, 06 Nov 1994 08:49:37 GMT")];
+    let early: [Field<'_>; 2] = [(b"Vary", b"B"), (b"Date", b"Sun, 06 Nov 1994 08:49:36 GMT")];
+    assert!(store.store(KEY, &Request::new(b"GET", &[(b"A", b"1")]), &Response::new(200, b"", &late), b"late", T, T));
+    assert!(store.store(KEY, &Request::new(b"GET", &[(b"B", b"1")]), &Response::new(200, b"", &early), b"early", T, T));
+    assert!(body_of(&mut store, KEY, &request, T) == Some(b"late".to_vec()));
+    // Being used does not change which one it is.
+    assert!(body_of(&mut store, KEY, &[(b"B", b"1")], T) == Some(b"early".to_vec()));
+    assert!(body_of(&mut store, KEY, &request, T) == Some(b"late".to_vec()));
+}
+
+#[partial]
+#[test]
+fn section_4_a_response_is_served_with_its_present_age() {
+    let mut store = Store::new(1 << 20);
+    assert!(put(&mut store, KEY, &[(b"Cache-Control", b"max-age=60"), (b"age", b"5")], b"body"));
+    match store.lookup(KEY, &Request::new(b"GET", &[]), T + 10) {
+        Lookup::Found { verdict, stored } => {
+            assert!(verdict == Verdict::Fresh && stored.status() == 200 && stored.reason() == b"OK" && stored.body() == b"body");
+            assert!(field_of(&stored, b"Age") == [b"15".to_vec()] && field_of(&stored, b"age").len() == 0);
+            assert!(field_of(&stored, b"Cache-Control").len() == 1 && stored.policy().lifetime() == 60);
+        }
+        Lookup::Miss => panic!("a miss"),
+    }
+    assert!(body_of(&mut store, b"https://a.test/other", &[], T).is_none());
+    assert!(matches!(store.lookup(KEY, &Request::new(b"HEAD", &[]), T), Lookup::Miss));
+}
+
+#[partial]
+#[test]
+fn section_4_1_vary_chooses_by_the_fields_of_the_request() {
+    let vary: [Field<'_>; 2] = [(b"Vary", b"Accept, , x-a"), (b"Vary", b"X-B")];
+    let first: [Field<'_>; 3] = [(b"accept", b"a"), (b"X-A", b"1"), (b"X-A", b"2")];
+    let policy = Policy::new(&Request::new(b"GET", &first), &Response::new(200, b"", &vary), T, T).unwrap();
+    assert!(policy.selects(&Request::new(b"GET", &first)));
+    assert!(policy.selects(&Request::new(b"GET", &[(b"x-a", b"1, 2"), (b"Accept", b"a"), (b"X-C", b"1")])));
+    assert!(!policy.selects(&Request::new(b"GET", &[(b"accept", b"b"), (b"X-A", b"1, 2")])));
+    assert!(!policy.selects(&Request::new(b"GET", &[(b"accept", b"a")])));
+    assert!(!policy.selects(&Request::new(b"GET", &[(b"accept", b"a"), (b"X-A", b"1, 2"), (b"X-B", b"")])));
+    assert!(!is_stored(200, &[(b"Cache-Control", b"max-age=60"), (b"Vary", b"Accept, *")]));
+}
+
+#[partial]
+#[test]
+fn section_4_1_what_varies_is_kept_side_by_side() {
+    let mut store = Store::new(1 << 20);
+    let vary: [Field<'_>; 1] = [(b"Vary", b"X-A")];
+    for value in [b"1".as_slice(), b"2", b"1"] {
+        assert!(store.store(KEY, &Request::new(b"GET", &[(b"X-A", value)]), &Response::new(200, b"", &vary), value, T, T));
+    }
+    let held = store.bytes();
+    assert!(body_of(&mut store, KEY, &[(b"X-A", b"1")], T) == Some(b"1".to_vec()));
+    assert!(body_of(&mut store, KEY, &[(b"X-A", b"2")], T) == Some(b"2".to_vec()));
+    assert!(body_of(&mut store, KEY, &[], T).is_none());
+    assert!(store.store(KEY, &Request::new(b"GET", &[(b"X-A", b"2")]), &Response::new(200, b"", &vary), b"3", T, T));
+    assert!(store.bytes() == held && body_of(&mut store, KEY, &[(b"X-A", b"2")], T) == Some(b"3".to_vec()));
+}
+
+#[partial]
+#[test]
+fn section_4_2_1_max_age_goes_before_expires() {
+    let expires: Field<'_> = (b"Expires", b"Sun, 06 Nov 1994 08:51:17 GMT");
+    assert!(lifetime_of(200, &[(b"Date", DATE), expires]) == 100);
+    // Without a Date, the time of receipt counts.
+    assert!(lifetime_of(200, &[expires]) == 100);
+    assert!(lifetime_of(200, &[(b"Date", DATE), expires, (b"Cache-Control", b"max-age=7")]) == 7);
+    assert!(lifetime_of(200, &control(b"MAX-AGE=\"8\"")) == 8);
+    assert!(lifetime_of(200, &control(b"max-age=1, max-age=5")) == 1);
+    // A shared cache's lifetime is not this one's.
+    assert!(lifetime_of(200, &control(b"s-maxage=5, max-age=2")) == 2);
+}
+
+#[partial]
+#[test]
+fn section_4_2_1_what_cannot_be_read_is_stale() {
+    let modified: Field<'_> = (b"Last-Modified", b"Sun, 06 Nov 1994 08:32:57 GMT");
+    for wrong in [b"max-age=x".as_slice(), b"max-age", b"max-age=", b"max-age=-1", b"max-age=1.5"] {
+        assert!(lifetime_of(200, &[(b"Cache-Control", wrong), modified]) == 0);
+    }
+    for wrong in [b"0".as_slice(), b"-1", b"Sun, 06 Nov 1994 08:51:17 UTC", b""] {
+        assert!(lifetime_of(200, &[(b"Expires", wrong), modified]) == 0);
+    }
+    // One that has passed, too.
+    assert!(lifetime_of(200, &[(b"Date", DATE), (b"Expires", b"Sun, 06 Nov 1994 08:49:36 GMT")]) == 0);
+}
+
+#[partial]
+#[test]
+fn section_4_2_2_a_tenth_of_the_time_since_the_last_change() {
+    let old: [Field<'_>; 2] = [(b"Date", DATE), (b"Last-Modified", b"Sun, 06 Nov 1994 08:32:57 GMT")];
+    assert!(lifetime_of(200, &old) == 100 && lifetime_of(410, &old) == 100);
+    assert!(lifetime_of(200, &[(b"Date", DATE)]) == 0);
+    // Another status needs `public`; `private` does not allow a guess.
+    assert!(lifetime_of(302, &[old[0], old[1], (b"Cache-Control", b"public")]) == 100);
+    assert!(lifetime_of(302, &[old[0], old[1], (b"Cache-Control", b"private")]) == 0);
+    // A change after the Date gives nothing.
+    assert!(lifetime_of(200, &[(b"Date", DATE), (b"Last-Modified", b"Sun, 06 Nov 1994 09:00:00 GMT")]) == 0);
+}
+
+#[partial]
+#[test]
+fn section_4_2_3_the_age_is_the_larger_of_two() {
+    let at = |fields: &[Field<'_>], sent: u64, received: u64, now: u64| {
+        Policy::new(&Request::new(b"GET", &[]), &Response::new(200, b"", fields), sent, received).unwrap().age(now)
+    };
+    assert!(at(&[(b"Date", DATE)], T, T, T) == 0 && at(&[(b"Date", DATE)], T, T, T + 7) == 7);
+    // By the Date it was 30 seconds old when it came; by its Age and the way, 20 + 5.
+    assert!(at(&[(b"Date", DATE), (b"Age", b"20")], T + 25, T + 30, T + 31) == 31);
+    // By its Age and the way, 40 + 5.
+    assert!(at(&[(b"Date", DATE), (b"Age", b" 40 ")], T + 25, T + 30, T + 31) == 46);
+    // A Date to come and an Age that is no number count for nothing, and so does a clock that went back.
+    assert!(at(&[(b"Date", DATE), (b"Age", b"x")], T - 9, T - 9, T - 8) == 1);
+    assert!(at(&[], T, T, T - 5) == 0 && at(&[], T + 5, T, T) == 0);
+    assert!(at(&[(b"Age", b"99999999999999999999999")], T, T, T + 1) == 2147483649);
+    assert!(at(&[(b"Age", b"99999999999999999999999")], T, T, u64::MAX) == u64::MAX);
+    assert!(at(&[], 0, u64::MAX, 0) == u64::MAX && at(&[], u64::MAX, 0, 0) == 0);
+}
+
+#[partial]
+#[test]
+fn section_4_2_4_some_responses_are_never_served_stale() {
+    let plain = policy_of(200, &control(b"max-age=10")).unwrap();
+    assert!(verdict_of(&plain, b"", T + 9) == Verdict::Fresh && verdict_of(&plain, b"", T + 10) == Verdict::Stale);
+    let strict = policy_of(200, &control(b"max-age=10, must-revalidate")).unwrap();
+    assert!(verdict_of(&strict, b"", T + 9) == Verdict::Fresh && verdict_of(&strict, b"", T + 10) == Verdict::MustValidate);
+    assert!(verdict_of(&strict, b"max-stale", T + 10) == Verdict::MustValidate);
+    // It is still fresh, though not enough for the request.
+    assert!(verdict_of(&strict, b"max-age=3", T + 9) == Verdict::Stale);
+}
+
+#[partial]
+#[test]
+fn section_4_3_1_validators_make_conditions() {
+    let both = policy_of(200, &[(b"etag", b"W/\"1\""), (b"Last-Modified", DATE)]).unwrap().conditions();
+    assert!(both.len() == 2 && both[0].0 == b"If-None-Match" && both[0].1 == b"W/\"1\"");
+    assert!(both[1].0 == b"If-Modified-Since" && both[1].1 == DATE);
+    assert!(policy_of(200, &[]).unwrap().conditions().len() == 0);
+}
+
+#[partial]
+#[test]
+fn section_4_3_4_a_304_is_for_the_response_with_its_etag() {
+    let tagged: [Field<'_>; 2] = [(b"ETag", b"\"1\""), (b"Last-Modified", DATE)];
+    let takes = |held: &[Field<'_>], status: u16, new: &[Field<'_>]| {
+        policy_of(200, held).unwrap().freshen(&Request::new(b"GET", &[]), &Response::new(status, b"", new), T, T)
+    };
+    assert!(takes(&tagged, 304, &[]) && takes(&tagged, 304, &[(b"ETag", b"\"1\"")]));
+    assert!(!takes(&tagged, 200, &[]) && !takes(&tagged, 304, &[(b"ETag", b"\"2\""), (b"Last-Modified", DATE)]));
+    // A weak one matches by what follows its mark; a strong one is not a weak one.
+    assert!(takes(&tagged, 304, &[(b"ETag", b"W/\"1\"")]) && !takes(&tagged, 304, &[(b"ETag", b"W/\"2\"")]));
+    assert!(takes(&[(b"ETag", b"W/\"1\"")], 304, &[(b"ETag", b"W/\"1\"")]) && !takes(&[(b"ETag", b"W/\"1\"")], 304, &[(b"ETag", b"\"1\"")]));
+    // Without an ETag in both, Last-Modified decides; without either in the 304, it is for what was asked about.
+    assert!(takes(&tagged, 304, &[(b"X-A", b"1")]) && !takes(&[(b"ETag", b"\"1\"")], 304, &[(b"Last-Modified", DATE)]));
+    assert!(takes(&tagged, 304, &[(b"Last-Modified", DATE)]) && takes(&[], 304, &[]));
+    assert!(!takes(&tagged, 304, &[(b"Last-Modified", b"Sun, 06 Nov 1994 08:49:38 GMT")]));
+    assert!(takes(&[(b"Last-Modified", DATE)], 304, &[(b"ETag", b"\"2\""), (b"Last-Modified", DATE)]));
+    assert!(!takes(&[(b"Last-Modified", DATE)], 304, &[(b"ETag", b"\"2\"")]) && !takes(&[], 304, &[(b"ETag", b"\"2\"")]));
+}
+
+#[partial]
+#[test]
+fn section_4_3_4_a_304_finds_its_response_among_several() {
+    let mut store = Store::new(1 << 20);
+    let late: [Field<'_>; 3] = [(b"Vary", b"A"), (b"ETag", b"\"late\""), (b"Date", DATE)];
+    let early: [Field<'_>; 3] = [(b"Vary", b"B"), (b"ETag", b"\"early\""), (b"Date", b"Sun, 06 Nov 1994 08:49:36 GMT")];
+    assert!(store.store(KEY, &Request::new(b"GET", &[(b"A", b"1")]), &Response::new(200, b"", &late), b"late", T, T));
+    assert!(store.store(KEY, &Request::new(b"GET", &[(b"B", b"1")]), &Response::new(200, b"", &early), b"early", T, T));
+    let both: [Field<'_>; 2] = [(b"A", b"1"), (b"B", b"1")];
+    let request = Request::new(b"GET", &both);
+    assert!(store.freshen(KEY, &request, &Response::new(304, b"", &[(b"ETag", b"\"none\"")]), T, T).is_none());
+    // Without a validator it may be for either.
+    assert!(store.freshen(KEY, &request, &Response::new(304, b"", &[]), T, T).is_none());
+    assert!(store.freshen(KEY, &Request::new(b"GET", &[(b"B", b"1")]), &Response::new(304, b"", &[]), T, T).is_some());
+    assert!(store.freshen(KEY, &request, &Response::new(304, b"", &[(b"ETag", b"\"early\"")]), T, T).unwrap().body() == b"early");
+    // The other one is gone, for every request.
+    assert!(body_of(&mut store, KEY, &both, T) == Some(b"early".to_vec()));
+    assert!(body_of(&mut store, KEY, &[(b"A", b"1")], T).is_none());
+}
+
+#[partial]
+#[test]
+fn section_4_1_a_304_can_change_what_varies() {
+    let asked: [Field<'_>; 1] = [(b"X-A", b"1")];
+    let request = Request::new(b"GET", &asked);
+    let mut policy = Policy::new(&request, &Response::new(200, b"", &[(b"X-B", b"old")]), T, T).unwrap();
+    assert!(policy.selects(&Request::new(b"GET", &[])));
+    assert!(policy.freshen(&request, &Response::new(304, b"", &[(b"Vary", b"X-A")]), T, T));
+    assert!(policy.selects(&request) && !policy.selects(&Request::new(b"GET", &[])));
+    assert!(!policy.freshen(&request, &Response::new(304, b"", &[(b"Vary", b"*"), (b"X-B", b"new")]), T, T));
+    assert!(policy.fields().len() == 2 && policy.fields()[0].1 == b"old");
+}
+
+#[partial]
+#[test]
+fn a_newer_response_replaces_the_older_even_if_it_is_not_stored() {
+    let mut store = Store::new(1000);
+    let get = Request::new(b"GET", &[]);
+    let huge = [b'x'; 1000];
+    let quiet = control(b"no-store");
+    assert!(put(&mut store, b"other", &[], b"o"));
+    for (status, fields, body) in [(200, quiet.as_slice(), b"new".as_slice()), (403, &[], b"new"), (200, &[], &huge)] {
+        assert!(put(&mut store, KEY, &[], b"old"));
+        assert!(!store.store(KEY, &get, &Response::new(status, b"", fields), body, T, T));
+        assert!(body_of(&mut store, KEY, &[], T).is_none() && body_of(&mut store, b"other", &[], T).is_some());
+    }
+    assert!(put(&mut store, KEY, &[], b"old"));
+    for status in [100, 206, 304, 500, 503, 600] {
+        assert!(!store.store(KEY, &get, &Response::new(status, b"", &[]), b"new", T, T));
+        assert!(body_of(&mut store, KEY, &[], T) == Some(b"old".to_vec()));
+    }
+    assert!(!store.store(KEY, &Request::new(b"GET", &quiet), &Response::new(200, b"", &[]), b"new", T, T));
+    assert!(!store.store(KEY, &Request::new(b"HEAD", &[]), &Response::new(200, b"", &[]), b"new", T, T));
+    assert!(body_of(&mut store, KEY, &[], T) == Some(b"old".to_vec()));
+}
+
+#[partial]
+#[test]
+fn section_4_3_4_a_304_makes_the_stored_response_fresh() {
+    let mut store = Store::new(1 << 20);
+    let get = Request::new(b"GET", &[]);
+    assert!(put(&mut store, KEY, &[(b"Cache-Control", b"max-age=1"), (b"ETag", b"\"1\"")], b"body"));
+    assert!(matches!(store.lookup(KEY, &get, T + 5), Lookup::Found { verdict: Verdict::Stale, .. }));
+    assert!(store.freshen(KEY, &get, &Response::new(304, b"", &[(b"ETag", b"\"2\"")]), T + 5, T + 5).is_none());
+    let new: [Field<'_>; 2] = [(b"Cache-Control", b"max-age=60"), (b"X-A", b"new")];
+    {
+        let stored = store.freshen(KEY, &get, &Response::new(304, b"", &new), T + 5, T + 5).unwrap();
+        // The server has just validated it, so it has no Age.
+        assert!(stored.body() == b"body" && stored.status() == 200 && field_of(&stored, b"X-A").len() == 1);
+        assert!(field_of(&stored, b"Age").len() == 0);
+    }
+    assert!(matches!(store.lookup(KEY, &get, T + 64), Lookup::Found { verdict: Verdict::Fresh, .. }));
+    assert!(matches!(store.lookup(KEY, &get, T + 65), Lookup::Found { verdict: Verdict::Stale, .. }));
+    assert!(store.freshen(b"other", &get, &Response::new(304, b"", &[]), T, T).is_none());
+}
+
+#[partial]
+#[test]
+fn section_4_4_an_unsafe_request_drops_what_is_stored() {
+    let post = |store: &mut Store, method: &[u8], status: u16| {
+        assert!(!store.store(KEY, &Request::new(method, &[]), &Response::new(status, b"", &control(b"max-age=60")), b"", T, T));
+    };
+    let mut store = Store::new(1 << 20);
+    assert!(put(&mut store, b"other", &[], b"o"));
+    for (method, status) in [(b"POST".as_slice(), 200), (b"PUT", 204), (b"DELETE", 303), (b"X", 399)] {
+        assert!(put(&mut store, KEY, &[], b"body"));
+        post(&mut store, method, status);
+        assert!(body_of(&mut store, KEY, &[], T).is_none());
+    }
+    for (method, status) in [(b"POST".as_slice(), 400), (b"POST", 500), (b"POST", 100), (b"HEAD", 200), (b"OPTIONS", 200), (b"TRACE", 200)] {
+        assert!(put(&mut store, KEY, &[], b"body"));
+        post(&mut store, method, status);
+        assert!(body_of(&mut store, KEY, &[], T).is_some());
+    }
+    store.invalidate(KEY);
+    assert!(body_of(&mut store, KEY, &[], T).is_none() && body_of(&mut store, b"other", &[], T).is_some());
+}
+
+#[partial]
+#[test]
+fn section_5_2_a_quoted_comma_separates_nothing() {
+    assert!(is_stored(200, &control(b"x=\"a, no-store, b\", max-age=1")));
+    assert!(is_stored(200, &control(b"x=\"a\\\", no-store, b\"")));
+    assert!(!is_stored(200, &control(b"x=\"a\", no-store")));
+    // Two fields are one list.
+    let two: [Field<'_>; 2] = [(b"Cache-Control", b"max-age=5"), (b"cache-control", b"No-Store")];
+    assert!(!is_stored(200, &two));
+}
+
+#[partial]
+#[test]
+fn section_5_2_1_a_request_says_how_fresh() {
+    let policy = policy_of(200, &control(b"max-age=60")).unwrap();
+    let ask = |asked: &[u8], after: u64| verdict_of(&policy, asked, T + after);
+    assert!(ask(b"max-age=10", 10) == Verdict::Fresh && ask(b"max-age=10", 11) == Verdict::Stale);
+    assert!(ask(b"max-age=x", 1) == Verdict::Stale);
+    assert!(ask(b"max-stale=10", 70) == Verdict::Fresh && ask(b"max-stale=10", 71) == Verdict::Stale);
+    assert!(ask(b"max-stale", 7000) == Verdict::Fresh && ask(b"max-stale=x", 61) == Verdict::Stale);
+    assert!(ask(b"min-fresh=10", 49) == Verdict::Fresh && ask(b"min-fresh=10", 50) == Verdict::Stale);
+    assert!(ask(b"min-fresh=x", 0) == Verdict::Stale);
+    assert!(ask(b"no-cache", 0) == Verdict::MustValidate);
+    assert!(Request::new(b"GET", &control(b"only-if-cached")).only_if_cached());
+    assert!(!Request::new(b"GET", &control(b"no-cache")).only_if_cached());
+}
+
+#[partial]
+#[test]
+fn section_5_2_1_5_a_request_with_no_store_leaves_no_trace() {
+    let mut store = Store::new(1 << 20);
+    let quiet = control(b"no-store");
+    assert!(!store.store(KEY, &Request::new(b"GET", &quiet), &Response::new(200, b"", &[]), b"", T, T) && store.bytes() == 0);
+    assert!(Policy::new(&Request::new(b"GET", &quiet), &Response::new(200, b"", &[]), T, T).is_none());
+    assert!(put(&mut store, KEY, &[], b"body") && body_of(&mut store, KEY, &quiet, T).is_none());
+}
+
+#[partial]
+#[test]
+fn section_5_2_2_a_response_says_what_may_be_done() {
+    assert!(!is_stored(200, &control(b"no-store, max-age=60")));
+    for asks in [b"no-cache, max-age=60".as_slice(), b"max-age=60, no-cache=\"Set-Cookie\""] {
+        assert!(verdict_of(&policy_of(200, &control(asks)).unwrap(), b"max-stale", T) == Verdict::MustValidate);
+    }
+    assert!(is_stored(200, &control(b"must-understand, max-age=60")));
+    assert!(is_stored(299, &control(b"max-age=60")) && !is_stored(299, &control(b"must-understand, max-age=60")));
+}
+
+#[partial]
+#[test]
+fn a_304_with_no_store_changes_nothing() {
+    let mut store = Store::new(1 << 20);
+    let get = Request::new(b"GET", &[]);
+    assert!(put(&mut store, KEY, &[(b"X-A", b"old")], b"body"));
+    let held = store.bytes();
+    let new: [Field<'_>; 2] = [(b"Cache-Control", b"no-store"), (b"X-A", b"new")];
+    assert!(field_of(&store.freshen(KEY, &get, &Response::new(304, b"", &new), T, T).unwrap(), b"X-A") == [b"old".to_vec()]);
+    assert!(store.bytes() == held);
+}
+
+#[partial]
+#[test]
+fn a_store_counts_all_that_it_keeps() {
+    let mut store = Store::new(1 << 20);
+    let request: [Field<'_>; 1] = [(b"X-A", b"12345")];
+    let response = Response::new(200, b"OK", &[(b"Vary", b"x-a, x-b")]);
+    assert!(store.store(b"key", &Request::new(b"GET", &request), &response, b"body", T, T));
+    // The key, the reason, the body, the field, and the two names of Vary with the one value.
+    assert!(store.bytes() == ENTRY_COST + 3 + 2 + 4 + (FIELD_COST + 4 + 8) + (FIELD_COST + 3 + 5) + (FIELD_COST + 3));
+    store.clear();
+    assert!(store.bytes() == 0 && store.limit() == 1 << 20);
+}
+
+#[partial]
+#[test]
+fn a_full_store_drops_the_least_recently_used() {
+    // Room for two of these and not for three.
+    let one = ENTRY_COST + 1 + 2 + 100;
+    let mut store = Store::new(3 * one - 1);
+    let body = [b'x'; 100];
+    assert!(put(&mut store, b"a", &[], &body) && put(&mut store, b"b", &[], &body) && store.bytes() == 2 * one);
+    assert!(body_of(&mut store, b"a", &[], T).is_some());
+    assert!(put(&mut store, b"c", &[], &body) && store.bytes() == 2 * one);
+    assert!(body_of(&mut store, b"b", &[], T).is_none());
+    assert!(body_of(&mut store, b"a", &[], T).is_some() && body_of(&mut store, b"c", &[], T).is_some());
+    // What costs more than the whole limit drops nothing else.
+    let huge = [b'y'; 1000];
+    assert!(!put(&mut store, b"d", &[], &huge) && store.bytes() == 2 * one);
+}
+
+#[partial]
+#[test]
+fn a_304_keeps_to_the_limit() {
+    let get = Request::new(b"GET", &[]);
+    let one = ENTRY_COST + 1 + 2 + 100;
+    let body = [b'x'; 100];
+    let new: [Field<'_>; 1] = [(b"X-A", b"new")];
+    let mut store = Store::new(2 * one);
+    assert!(put(&mut store, b"a", &[], &body) && put(&mut store, b"b", &[], &body));
+    // The larger fields of one leave no room for the other.
+    assert!(field_of(&store.freshen(b"a", &get, &Response::new(304, b"", &new), T, T).unwrap(), b"X-A").len() == 1);
+    assert!(store.bytes() == one + FIELD_COST + 6 && body_of(&mut store, b"b", &[], T).is_none());
+    // Where they do not fit at all, the response stays as it was.
+    let mut small = Store::new(one);
+    assert!(put(&mut small, b"a", &[], &body));
+    assert!(field_of(&small.freshen(b"a", &get, &Response::new(304, b"", &new), T, T).unwrap(), b"X-A").len() == 0);
+    assert!(small.bytes() == one);
+}
+
+#[partial]
+#[test]
+fn a_response_has_limits() {
+    let mut fields: Vec<Field<'_>> = Vec::new();
+    for _ in 0..MAX_FIELDS {
+        fields.push((b"X", b""));
+    }
+    assert!(is_stored(200, &fields));
+    let more: [Field<'_>; 1] = [(b"Y", b"")];
+    assert!(!policy_of(200, &fields).unwrap().freshen(&Request::new(b"GET", &[]), &Response::new(304, b"", &more), T, T));
+    fields.push((b"X", b""));
+    assert!(!is_stored(200, &fields));
+    let mut names: Vec<u8> = b"a".to_vec();
+    for _ in 1..MAX_NAMES {
+        names.extend_from_slice(b",a");
+    }
+    assert!(is_stored(200, &[(b"Vary", &names)]) && is_stored(200, &[(b"Connection", &names)]));
+    names.extend_from_slice(b",a");
+    assert!(!is_stored(200, &[(b"Vary", &names)]) && !is_stored(200, &[(b"Connection", &names)]));
+}

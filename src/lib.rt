@@ -1,0 +1,26 @@
+// Copyright 2026 The larder contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a private HTTP cache may store and serve (RFC 9111), and a store in memory with a limit in bytes. Private means that
+//! it is for one user: it keeps responses that are nobody else's to see.
+//!
+//! [`Policy`] decides over one response: whether it may be stored, for how long it is fresh, its age, which requests it
+//! answers, what validates it and what a 304 changes. [`Store`] keeps responses by it, and drops the least recently used
+//! when it is full.
+//!
+//! The can reads no clock: times are seconds since 1970-01-01 00:00 UTC, and the caller gives them, in any order. Every function ends,
+//! does not panic and stays in bounds, and a `Store` never holds more than its limit.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod fields;
+mod policy;
+mod store;
+
+pub use fields::{Fields, Request, Response};
+pub use policy::{MAX_FIELDS, MAX_NAMES, Policy, Verdict};
+pub use store::{ENTRY_COST, FIELD_COST, Lookup, Store, Stored};
+
+#[cfg(test)]
+mod tests;

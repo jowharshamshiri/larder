@@ -1,0 +1,372 @@
+// Copyright 2026 The larder contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The rules for one response: storing, freshness, age, Vary, validation and freshening.
+
+use crate::fields::{
+    Directive, Field, Fields, Request, Response, copy, date, delta_seconds, directives, has, lent_directives, lent_value,
+    list, same, seconds, trim, value,
+};
+
+/// The most header fields that a stored response may have. One with more is not stored.
+pub const MAX_FIELDS: usize = 1000;
+
+/// The most names that a stored response's Vary, or its Connection, may have. One with more is not stored.
+pub const MAX_NAMES: usize = 64;
+
+/// What a request may be served of a stored response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// It may be served as it is.
+    Fresh,
+    /// It has to be validated first: it is no longer fresh, or not as fresh as the request's max-age or min-fresh asks. A cache
+    /// that cannot reach the server may serve it all the same (section 4.2.4).
+    Stale,
+    /// It has to be validated first, and may not be served if that fails: the response or the request says no-cache, or the
+    /// response says must-revalidate and is no longer fresh.
+    MustValidate,
+}
+
+/// What a private cache, for one user, goes by for a stored response: its status and header fields, what the request had in the fields that Vary names,
+/// and when the request was sent and the response received.
+#[derive(Clone, Drop)]
+pub struct Policy {
+    status: u16,
+    fields: Vec<Field>,
+    vary: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    sent: u64,
+    received: u64,
+    date: u64,
+    lifetime: u64,
+    no_cache: bool,
+    must_revalidate: bool,
+}
+
+impl Policy {
+    /// The policy of a response to `request`, or `None` if it may not be stored (section 3). It may if the request is a GET (no
+    /// other method's response is stored)
+    /// and the response is final and whole; neither says no-store; Vary is no `*`; and there is explicit freshness,
+    /// `public`, `private`, or a status that is cacheable by default. `sent` and `received` are the times of the request and
+    /// of its response.
+    pub fn new(request: &Request<'_>, response: &Response<'_>, sent: u64, received: u64) -> Option<Policy> {
+        let status = response.status();
+        if request.method() != b"GET" || status < 200 || status > 599 || status == 206 || status == 304 {
+            return None;
+        }
+        if response.fields().len() > MAX_FIELDS || has(&lent_directives(request.fields()), b"no-store") {
+            return None;
+        }
+        let said = lent_directives(response.fields());
+        if has(&said, b"no-store") || has(&said, b"must-understand") && !is_understood(status) {
+            return None;
+        }
+        let is_explicit = has(&said, b"max-age") || has(&said, b"public") || has(&said, b"private")
+            || lent_value(response.fields(), b"Expires").is_some();
+        if !is_explicit && !is_heuristic(status) {
+            return None;
+        }
+        let vary = varying(request, lent_value(response.fields(), b"Vary"))?;
+        let fields = kept(response.fields())?;
+        Some(Policy::of(status, fields, vary, sent, received))
+    }
+
+    fn of(status: u16, fields: Vec<Field>, vary: Vec<(Vec<u8>, Option<Vec<u8>>)>, sent: u64, received: u64) -> Policy {
+        let said = directives(&fields);
+        let date = dated(&fields, b"Date").unwrap_or(received);
+        let lifetime = lifetime(status, &fields, &said, date);
+        let no_cache = has(&said, b"no-cache");
+        let must_revalidate = has(&said, b"must-revalidate");
+        Policy { status, fields, vary, sent, received, date, lifetime, no_cache, must_revalidate }
+    }
+
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// For how many seconds the response is fresh from when it was made (section 4.2.1): its max-age, else Expires less
+    /// Date, else a tenth of the time from Last-Modified to Date (section 4.2.2), else 0. What cannot be read is 0.
+    pub fn lifetime(&self) -> u64 {
+        self.lifetime
+    }
+
+    /// How many seconds before `now` the server made or validated the response (section 4.2.3). A time that lies before one
+    /// that it should follow counts as the same time, and an age too large for a `u64` is the largest.
+    pub fn age(&self, now: u64) -> u64 {
+        let apparent = self.received.saturating_sub(self.date);
+        let said = match value(&self.fields, b"Age") {
+            Some(text) => delta_seconds(&trim(&text)).unwrap_or(0),
+            None => 0,
+        };
+        let corrected = said.saturating_add(self.received.saturating_sub(self.sent));
+        let initial = if apparent > corrected { apparent } else { corrected };
+        initial.saturating_add(now.saturating_sub(self.received))
+    }
+
+    /// Whether the response answers `request`, for the same URL, by the fields that Vary names (section 4.1). Only a GET is answered: not
+    /// a HEAD, though a cache may do that.
+    pub fn selects(&self, request: &Request<'_>) -> bool {
+        if request.method() != b"GET" {
+            return false;
+        }
+        for (name, held) in &self.vary {
+            if !is_value(&lent_value(request.fields(), name), held) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `request`, which the response answers, may be served it at `now` (sections 4.2 and 5.2.1).
+    pub fn verdict(&self, request: &Request<'_>, now: u64) -> Verdict {
+        let asked = lent_directives(request.fields());
+        if self.no_cache || has(&asked, b"no-cache") {
+            return Verdict::MustValidate;
+        }
+        let age = self.age(now);
+        if self.must_revalidate && age >= self.lifetime {
+            return Verdict::MustValidate;
+        }
+        // A limit that cannot be read allows nothing.
+        let is_too_old = match seconds(&asked, b"max-age") {
+            Some(most) => age > most.unwrap_or(0),
+            None => false,
+        };
+        let margin = match seconds(&asked, b"min-fresh") {
+            Some(least) => least.unwrap_or(self.lifetime),
+            None => 0,
+        };
+        let is_fresh = self.lifetime > age.saturating_add(margin) || margin == 0 && self.is_allowed_stale(&asked, age);
+        if is_fresh && !is_too_old { Verdict::Fresh } else { Verdict::Stale }
+    }
+
+    /// Whether the request takes a response that is stale by so much (section 5.2.1.2).
+    fn is_allowed_stale(&self, asked: &[Directive], age: u64) -> bool {
+        if !has(asked, b"max-stale") {
+            return false;
+        }
+        match seconds(asked, b"max-stale") {
+            Some(Some(most)) => age.saturating_sub(self.lifetime) <= most,
+            // Without an argument it takes any; with one that is no number, none.
+            _ => is_bare(asked, b"max-stale"),
+        }
+    }
+
+    /// The fields that make a request for the same URL validate the response (section 4.3.1): If-None-Match and
+    /// If-Modified-Since, as far as it has an ETag and a Last-Modified. With neither it cannot be validated.
+    pub fn conditions(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        if let Some(tag) = value(&self.fields, b"ETag") {
+            out.push((copy(b"If-None-Match"), tag));
+        }
+        if let Some(modified) = value(&self.fields, b"Last-Modified") {
+            out.push((copy(b"If-Modified-Since"), modified));
+        }
+        out
+    }
+
+    /// Takes the 304 that answers `request`, sent with the response's conditions (section 4.3.4). The 304's fields replace those
+    /// of the same names, but Content-Length stays, and the fields that are never stored are left out (section 3.2). An old
+    /// Age goes, and the times are the 304's. `false`, and nothing changes, if `response` is no 304, or its validators are
+    /// another response's, or it could not be stored: it says no-store or `Vary: *`, or there would be too many fields.
+    ///
+    /// A strong ETag in the 304 has to be the response's; a weak one has to be the same but for the `W/`. If one of the two has
+    /// no ETag, their Last-Modified have to be the same. A 304 with neither field is taken: the conditions were this
+    /// response's alone.
+    pub fn freshen(&mut self, request: &Request<'_>, response: &Response<'_>, sent: u64, received: u64) -> bool {
+        if !self.is_validated_by(response) {
+            return false;
+        }
+        match self.freshened(request, response, sent, received) {
+            Some(policy) => {
+                *self = policy;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `response` is a 304 for this response, by its validators.
+    pub(crate) fn is_validated_by(&self, response: &Response<'_>) -> bool {
+        if response.status() != 304 {
+            return false;
+        }
+        let tag = lent_value(response.fields(), b"ETag");
+        if let (Some(new), Some(held)) = (&tag, &value(&self.fields, b"ETag")) {
+            return new.as_slice() == held.as_slice() || new.starts_with(b"W/") && opaque(new) == opaque(held);
+        }
+        let modified = lent_value(response.fields(), b"Last-Modified");
+        match (&modified, &value(&self.fields, b"Last-Modified")) {
+            (Some(new), Some(held)) => new.as_slice() == held.as_slice(),
+            _ => !has_validator(response),
+        }
+    }
+
+    /// The policy after the 304 `response`, or `None` if nothing of it may be stored.
+    pub(crate) fn freshened(&self, request: &Request<'_>, response: &Response<'_>, sent: u64, received: u64) -> Option<Policy> {
+        if response.fields().len() > MAX_FIELDS || has(&lent_directives(response.fields()), b"no-store") {
+            return None;
+        }
+        let new = kept(response.fields())?;
+        let mut fields: Vec<Field> = Vec::new();
+        for field in &self.fields {
+            // The Age was that of the response before.
+            if is_length(&field.0) || !names(&new, &field.0) && !same(&field.0, b"Age") {
+                fields.push((copy(&field.0), copy(&field.1)));
+            }
+        }
+        for field in &new {
+            if !is_length(&field.0) {
+                fields.push((copy(&field.0), copy(&field.1)));
+            }
+        }
+        if fields.len() > MAX_FIELDS {
+            return None;
+        }
+        let vary = varying(request, value(&fields, b"Vary"))?;
+        Some(Policy::of(self.status, fields, vary, sent, received))
+    }
+
+    /// The stored fields, in their order.
+    pub fn fields(&self) -> &[(Vec<u8>, Vec<u8>)]
+        ensures { result.now ≡ self.now.fields }
+    {
+        &self.fields
+    }
+
+    pub(crate) fn vary(&self) -> &[(Vec<u8>, Option<Vec<u8>>)]
+        ensures { result.now ≡ self.now.vary }
+    {
+        &self.vary
+    }
+
+    /// When the server made the response, by its Date, or else when it was received.
+    pub(crate) fn date(&self) -> u64 {
+        self.date
+    }
+}
+
+/// Statuses that are cacheable by default (RFC 9110, section 15.1), but for 206.
+fn is_heuristic(status: u16) -> bool {
+    status == 200 || status == 203 || status == 204 || status == 300 || status == 301 || status == 308
+        || status == 404 || status == 405 || status == 410 || status == 414 || status == 501
+}
+
+/// The final statuses that RFC 9110 defines, but for 206 and 304.
+fn is_understood(status: u16) -> bool {
+    status >= 200 && status <= 205 || status >= 300 && status <= 303 || status == 305 || status == 307 || status == 308
+        || status >= 400 && status <= 417 || status == 421 || status == 422 || status == 426
+        || status >= 500 && status <= 505
+}
+
+fn dated(fields: &[Field], name: &[u8]) -> Option<u64> {
+    date(&value(fields, name)?)
+}
+
+fn lifetime(status: u16, fields: &[Field], said: &[Directive], date: u64) -> u64 {
+    if let Some(most) = seconds(said, b"max-age") {
+        return most.unwrap_or(0);
+    }
+    if value(fields, b"Expires").is_some() {
+        return dated(fields, b"Expires").unwrap_or(0).saturating_sub(date);
+    }
+    if !is_heuristic(status) && !has(said, b"public") {
+        return 0;
+    }
+    match dated(fields, b"Last-Modified") {
+        Some(modified) => date.saturating_sub(modified) / 10,
+        None => 0,
+    }
+}
+
+fn is_bare(directives: &[Directive], name: &[u8]) -> bool {
+    for directive in directives {
+        if directive.0.as_slice() == name {
+            return directive.1.is_none();
+        }
+    }
+    false
+}
+
+fn is_value(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.as_slice() == y.as_slice(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether a response has an ETag or a Last-Modified.
+pub(crate) fn has_validator(response: &Response<'_>) -> bool {
+    lent_value(response.fields(), b"ETag").is_some() || lent_value(response.fields(), b"Last-Modified").is_some()
+}
+
+/// An ETag without the mark of a weak one.
+fn opaque(tag: &[u8]) -> &[u8] {
+    if tag.starts_with(b"W/") { &tag[2..] } else { tag }
+}
+
+/// The names in the value of Vary with what the request has for them. `None` if one is `*`, or there are more than
+/// `MAX_NAMES`.
+fn varying(request: &Request<'_>, vary: Option<Vec<u8>>) -> Option<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+    let mut out: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    let Some(text) = vary else { return Some(out) };
+    let wanted = list(&text);
+    if wanted.len() > MAX_NAMES {
+        return None;
+    }
+    for name in &wanted {
+        if name.as_slice() == b"*" {
+            return None;
+        }
+        out.push((copy(name), lent_value(request.fields(), name)));
+    }
+    Some(out)
+}
+
+/// The fields that are stored: all but those for one connection or a proxy (section 3.1). `None` if Connection has more
+/// than `MAX_NAMES` names.
+fn kept(fields: Fields<'_>) -> Option<Vec<Field>> {
+    let connection = match lent_value(fields, b"Connection") {
+        Some(text) => list(&text),
+        None => Vec::new(),
+    };
+    if connection.len() > MAX_NAMES {
+        return None;
+    }
+    let mut out: Vec<Field> = Vec::new();
+    for field in fields {
+        if !is_for_one_connection(field.0) && !is_among(&connection, field.0) {
+            out.push((copy(field.0), copy(field.1)));
+        }
+    }
+    Some(out)
+}
+
+fn is_for_one_connection(name: &[u8]) -> bool {
+    same(name, b"Connection") || same(name, b"Keep-Alive") || same(name, b"Proxy-Connection") || same(name, b"TE")
+        || same(name, b"Transfer-Encoding") || same(name, b"Upgrade") || same(name, b"Proxy-Authenticate")
+        || same(name, b"Proxy-Authentication-Info") || same(name, b"Proxy-Authorization")
+}
+
+fn is_among(names: &[Vec<u8>], name: &[u8]) -> bool {
+    for one in names {
+        if same(one, name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a field is named `name`.
+fn names(fields: &[Field], name: &[u8]) -> bool {
+    for field in fields {
+        if same(&field.0, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_length(name: &[u8]) -> bool {
+    same(name, b"Content-Length")
+}
