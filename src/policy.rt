@@ -5,7 +5,7 @@
 
 use crate::fields::{
     Directive, Field, Fields, Request, Response, copy, date, delta_seconds, directives, has, lent_directives, lent_value,
-    list, same, seconds, trim, value,
+    list, same, seconds, value,
 };
 
 /// The most header fields that a stored response may have. One with more is not stored.
@@ -19,16 +19,16 @@ pub const MAX_NAMES: usize = 64;
 pub enum Verdict {
     /// It may be served as it is.
     Fresh,
-    /// It has to be validated first: it is no longer fresh, or not as fresh as the request's max-age or min-fresh asks. A cache
-    /// that cannot reach the server may serve it all the same (section 4.2.4).
+    /// It has to be validated first: it is no longer fresh, or not as fresh as the request's max-age or min-fresh asks.
+    /// A cache that cannot reach the server may serve it all the same (section 4.2.4).
     Stale,
-    /// It has to be validated first, and may not be served if that fails: the response or the request says no-cache, or the
-    /// response says must-revalidate and is no longer fresh.
+    /// It has to be validated first, and may not be served if that fails: the response or the request says no-cache, or
+    /// the response says must-revalidate and is no longer fresh.
     MustValidate,
 }
 
-/// What a private cache, for one user, goes by for a stored response: its status and header fields, what the request had in the fields that Vary names,
-/// and when the request was sent and the response received.
+/// What a private cache, for one user, goes by for a stored response: its status and header fields, what the request
+/// had in the fields that Vary names, and when the request was sent and the response received.
 #[derive(Clone, Drop)]
 pub struct Policy {
     status: u16,
@@ -43,11 +43,10 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// The policy of a response to `request`, or `None` if it may not be stored (section 3). It may if the request is a GET (no
-    /// other method's response is stored)
-    /// and the response is final and whole; neither says no-store; Vary is no `*`; and there is explicit freshness,
-    /// `public`, `private`, or a status that is cacheable by default. `sent` and `received` are the times of the request and
-    /// of its response.
+    /// The policy of a response to `request`, or `None` if it may not be stored (section 3). It may if the request is a
+    /// GET, and no other method; the response is final and whole; neither says no-store; Vary is no `*`; and there is
+    /// explicit freshness, `public`, `private`, or a status that is cacheable by default. `sent` and `received` are the
+    /// times of the request and of its response.
     pub fn new(request: &Request<'_>, response: &Response<'_>, sent: u64, received: u64) -> Option<Policy> {
         let status = response.status();
         if request.method() != b"GET" || status < 200 || status > 599 || status == 206 || status == 304 {
@@ -89,12 +88,17 @@ impl Policy {
         self.lifetime
     }
 
-    /// How many seconds before `now` the server made or validated the response (section 4.2.3). A time that lies before one
-    /// that it should follow counts as the same time, and an age too large for a `u64` is the largest.
+    /// How many seconds before `now` the server made or validated the response (section 4.2.3). Without a Date, it
+    /// counts as made when it was received. A time that lies before one that it should follow counts as the same time,
+    /// and an age too large for a `u64` is the largest.
     pub fn age(&self, now: u64) -> u64 {
         let apparent = self.received.saturating_sub(self.date);
         let said = match value(&self.fields, b"Age") {
-            Some(text) => delta_seconds(&trim(&text)).unwrap_or(0),
+            // Of several, the first counts (section 5.1).
+            Some(text) => match list(&text).first() {
+                Some(first) => delta_seconds(first).unwrap_or(0),
+                None => 0,
+            },
             None => 0,
         };
         let corrected = said.saturating_add(self.received.saturating_sub(self.sent));
@@ -102,8 +106,8 @@ impl Policy {
         initial.saturating_add(now.saturating_sub(self.received))
     }
 
-    /// Whether the response answers `request`, for the same URL, by the fields that Vary names (section 4.1). Only a GET is answered: not
-    /// a HEAD, though a cache may do that.
+    /// Whether the response answers `request`, for the same URL, by the fields that Vary names (section 4.1). Only a
+    /// GET is answered: not a HEAD, though a cache may do that.
     pub fn selects(&self, request: &Request<'_>) -> bool {
         if request.method() != b"GET" {
             return false;
@@ -164,16 +168,17 @@ impl Policy {
         out
     }
 
-    /// Takes the 304 that answers `request`, sent with the response's conditions (section 4.3.4). The 304's fields replace those
-    /// of the same names, but Content-Length stays, and the fields that are never stored are left out (section 3.2). An old
-    /// Age goes, and the times are the 304's. `false`, and nothing changes, if `response` is no 304, or its validators are
-    /// another response's, or it could not be stored: it says no-store or `Vary: *`, or there would be too many fields.
+    /// Takes the 304 that answers `request`, sent with the response's conditions (section 4.3.4). The 304's fields
+    /// replace those of the same names, but Content-Length stays, and the fields that are never stored are left out
+    /// (section 3.2). The old Age and Date go, and the times are the 304's. `false`, and nothing changes, if the
+    /// response does not answer `request`, or `response` is no 304, or its validators are another response's, or it
+    /// could not be stored: it says no-store or `Vary: *`, or there would be too many fields.
     ///
-    /// A strong ETag in the 304 has to be the response's; a weak one has to be the same but for the `W/`. If one of the two has
-    /// no ETag, their Last-Modified have to be the same. A 304 with neither field is taken: the conditions were this
-    /// response's alone.
+    /// A strong ETag in the 304 has to be the response's; a weak one has to be the same but for the `W/`. If one of the
+    /// two has no ETag, their Last-Modified have to be the same. A 304 with neither field is taken: the conditions were
+    /// this response's alone.
     pub fn freshen(&mut self, request: &Request<'_>, response: &Response<'_>, sent: u64, received: u64) -> bool {
-        if !self.is_validated_by(response) {
+        if !self.selects(request) || !self.is_validated_by(response) {
             return false;
         }
         match self.freshened(request, response, sent, received) {
@@ -209,8 +214,9 @@ impl Policy {
         let new = kept(response.fields())?;
         let mut fields: Vec<Field> = Vec::new();
         for field in &self.fields {
-            // The Age was that of the response before.
-            if is_length(&field.0) || !names(&new, &field.0) && !same(&field.0, b"Age") {
+            // The Age and the Date were those of the response before.
+            let is_time = same(&field.0, b"Age") || same(&field.0, b"Date");
+            if is_length(&field.0) || !is_time && !names(&new, &field.0) {
                 fields.push((copy(&field.0), copy(&field.1)));
             }
         }

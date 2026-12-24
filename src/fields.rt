@@ -166,20 +166,22 @@ pub fn trim(s: &[u8]) -> Vec<u8> {
 }
 
 /// The parts of a list between its commas, without the spaces around them and without the empty ones. A comma in a
-/// quoted string is no separator.
+/// quoted string is no separator, but one after a quote that is never closed is.
 pub fn list(s: &[u8]) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     let mut current: Vec<u8> = Vec::new();
+    // Where in `current` the last quoted string starts.
+    let mut opened: usize = 0;
     let mut is_quoted = false;
     let mut is_escaped = false;
     for &b in s {
         if b == b',' && !is_quoted {
-            let part = trim(&current);
-            if part.len() > 0 {
-                out.push(part);
-            }
+            push_part(&mut out, &current);
             current = Vec::new();
             continue;
+        }
+        if b == b'"' && !is_quoted {
+            opened = current.len();
         }
         current.push(b);
         if is_escaped {
@@ -190,11 +192,28 @@ pub fn list(s: &[u8]) -> Vec<Vec<u8>> {
             is_quoted = !is_quoted;
         }
     }
-    let part = trim(&current);
+    if !is_quoted {
+        push_part(&mut out, &current);
+        return out;
+    }
+    let mut part: Vec<u8> = Vec::new();
+    for i in 0..current.len() {
+        if current[i] == b',' && i > opened {
+            push_part(&mut out, &part);
+            part = Vec::new();
+        } else {
+            part.push(current[i]);
+        }
+    }
+    push_part(&mut out, &part);
+    out
+}
+
+fn push_part(out: &mut Vec<Vec<u8>>, text: &[u8]) {
+    let part = trim(text);
     if part.len() > 0 {
         out.push(part);
     }
-    out
 }
 
 /// The directives of a request's Cache-Control (section 5.2).

@@ -24,10 +24,10 @@ struct Entry {
 
 /// Responses in memory for a private cache, for one user, each under a key that the caller chooses.
 ///
-/// It holds at most its limit in bytes, by its own count. A response counts `ENTRY_COST` and the lengths of its key, reason
-/// phrase and body; `FIELD_COST` and the lengths of name and value for each header field; and the same for each name in Vary, with
-/// the value that the request had. So a response with 10 fields costs 896 bytes and its bytes. The least recently used
-/// responses leave first.
+/// It holds at most its limit in bytes, by its own count. A response counts `ENTRY_COST` and the lengths of its key,
+/// reason phrase and body; `FIELD_COST` and the lengths of name and value for each header field; and the same for each
+/// name in Vary, with the value that the request had. So a response with 10 fields costs 896 bytes and its bytes. The
+/// least recently used responses leave first.
 #[derive(Drop)]
 pub struct Store {
     // The most recently used is first.
@@ -51,7 +51,18 @@ pub enum Lookup<'a> {
 #[derive(Drop)]
 pub struct Stored<'a> {
     entry: &'a Entry,
-    age: Option<Vec<u8>>,
+    age: Age,
+}
+
+/// Which Age a response is served with.
+#[derive(Drop)]
+enum Age {
+    /// The present one, in digits.
+    Present(Vec<u8>),
+    /// The stored one, if there is one: it came with the 304.
+    OfThe304,
+    /// None: a 304 has validated the response, and the stored Age is older.
+    Absent,
 }
 
 impl<'a> Stored<'a> {
@@ -71,16 +82,20 @@ impl<'a> Stored<'a> {
         &self.entry.policy
     }
 
-    /// The header fields to serve it with. After a lookup, Age is the present one (section 4); after a 304, the fields are
-    /// as they are stored.
+    /// The header fields to serve it with. After a lookup, Age is the present one (section 4); after a 304, it is
+    /// the 304's, if that had one.
     pub fn fields(&self) -> Vec<(&[u8], &[u8])> {
         let mut out: Vec<(&[u8], &[u8])> = Vec::new();
+        let keeps_age = match &self.age {
+            Age::OfThe304 => true,
+            _ => false,
+        };
         for field in self.entry.policy.fields() {
-            if self.age.is_none() || !same(&field.0, b"Age") {
+            if keeps_age || !same(&field.0, b"Age") {
                 out.push((field.0.as_slice(), field.1.as_slice()));
             }
         }
-        if let Some(age) = &self.age {
+        if let Age::Present(age) = &self.age {
             out.push((b"Age", age.as_slice()));
         }
         out
@@ -117,8 +132,8 @@ impl Store {
         self.bytes = 0;
     }
 
-    /// Looks for a response under `key` that answers `request` at `now` (section 4). Of several, it is the one that the server
-    /// made last. A request with no-store finds nothing, and one that is no GET neither.
+    /// Looks for a response under `key` that answers `request` at `now` (section 4). Of several, it is the one that the
+    /// server made last. A request with no-store finds nothing, and one that is no GET neither.
     pub fn lookup(&mut self, key: &[u8], request: &Request<'_>, now: u64) -> Lookup<'_>
         ensures { self.new.limit ≡ self.old.limit }
     {
@@ -130,18 +145,19 @@ impl Store {
         match self.entries.first() {
             Some(entry) => {
                 let verdict = entry.policy.verdict(request, now);
-                let age = Some(decimal(entry.policy.age(now)));
+                let age = Age::Present(decimal(entry.policy.age(now)));
                 Lookup::Found { verdict, stored: Stored { entry, age } }
             }
             None => Lookup::Miss,
         }
     }
 
-    /// Stores the response to `request` under `key`, if it may be stored (`Policy::new`) and costs no more than the limit.
-    /// Whether it did.
+    /// Stores the response to `request` under `key`, if it may be stored (`Policy::new`) and costs no more than the
+    /// limit. Whether it did.
     ///
     /// What the request would have found before goes, stored or not, since this response is newer. It stays if the
-    /// response is a 5xx, a 206 or a 304, or if the request says no-store. A response that is not stored drops nothing else.
+    /// response is a 5xx, a 206 or a 304, or if the request says no-store. A response that is not stored drops nothing
+    /// else.
     ///
     /// The response to an unsafe request, such as a POST, is not stored; if it is no error, it drops all that is stored
     /// under `key` (section 4.4).
@@ -183,12 +199,12 @@ impl Store {
         true
     }
 
-    /// Takes the 304 that answers `request`, sent with the conditions of what is stored under `key` (section 4.3.4), and gives
-    /// the response to serve. `Policy::freshen` says which responses a 304 is for and what it changes. Of several it is the
-    /// one that the server made last, and the others that answer the request go.
+    /// Takes the 304 that answers `request`, sent with the conditions of what is stored under `key` (section 4.3.4),
+    /// and gives the response to serve. `Policy::freshen` says which responses a 304 is for and what it changes. Of
+    /// several it is the one that the server made last, and the others that answer the request go.
     ///
-    /// `None` if no such response is stored, or if the 304 has neither ETag nor Last-Modified and several stored responses
-    /// answer the request: then the request has to be sent again without conditions. A 304 that may not be
+    /// `None` if no such response is stored, or if the 304 has neither ETag nor Last-Modified and several stored
+    /// responses answer the request: then the request has to be sent again without conditions. A 304 that may not be
     /// stored, or whose fields would not fit the limit, validates the response and changes nothing in it.
     pub fn freshen(&mut self, key: &[u8], request: &Request<'_>, response: &Response<'_>, sent: u64, received: u64) -> Option<Stored<'_>>
         ensures { self.new.limit ≡ self.old.limit }
@@ -199,20 +215,20 @@ impl Store {
         let index = self.find(key, request, Some(response))?;
         let entry = self.take(index);
         self.drop_matching(key, Some(request));
-        let entry = match entry.policy.freshened(request, response, sent, received) {
+        let (entry, age) = match entry.policy.freshened(request, response, sent, received) {
             Some(policy) => renewed(entry, policy, self.limit),
-            None => entry,
+            None => (entry, Age::Absent),
         };
         self.put(entry);
         match self.entries.first() {
-            Some(entry) => Some(Stored { entry, age: None }),
+            Some(entry) => Some(Stored { entry, age }),
             None => None,
         }
     }
 
-    /// Drops what is stored under `key`. After an unsafe request that was no error, a cache has to do this for the request's
-    /// URL, which `store` does, and may do it for the URLs of the same origin in the response's Location and Content-Location
-    /// (section 4.4).
+    /// Drops what is stored under `key`. After an unsafe request that was no error, a cache has to do this for the
+    /// request's URL, which `store` does, and may do it for the URLs of the same origin in the response's Location and
+    /// Content-Location (section 4.4).
     pub fn invalidate(&mut self, key: &[u8])
         ensures { self.new.limit ≡ self.old.limit }
     {
@@ -296,17 +312,18 @@ impl Store {
     }
 }
 
-/// The entry with another policy, if it then costs no more than `limit`, or else as it was.
-fn renewed(entry: Entry, policy: Policy, limit: usize) -> Entry
+/// The entry with another policy, if it then costs no more than `limit`, or else as it was, and the Age to serve it
+/// with.
+fn renewed(entry: Entry, policy: Policy, limit: usize) -> (Entry, Age)
     requires { entry.cost ≤ limit }
-    ensures { result.cost ≤ limit }
+    ensures { result.0.cost ≤ limit }
 {
     match price(&entry.key, &policy, &entry.reason, &entry.body) {
         Some(cost) if cost <= limit => {
             let Entry { key, policy: _, reason, body, cost: _ } = entry;
-            Entry { key, policy, reason, body, cost }
+            (Entry { key, policy, reason, body, cost }, Age::OfThe304)
         }
-        _ => entry,
+        _ => (entry, Age::Absent),
     }
 }
 

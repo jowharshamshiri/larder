@@ -404,6 +404,67 @@ fn section_5_2_a_quoted_comma_separates_nothing() {
 
 #[partial]
 #[test]
+fn section_4_2_3_after_a_304_without_a_date_the_age_counts_from_its_receipt() {
+    let get = Request::new(b"GET", &[]);
+    let mut policy = policy_of(200, &[(b"Date", DATE), (b"Cache-Control", b"max-age=60")]).unwrap();
+    assert!(policy.freshen(&get, &Response::new(304, b"", &[]), T + 3600, T + 3600));
+    assert!(policy.age(T + 3601) == 1 && policy.verdict(&get, T + 3601) == Verdict::Fresh);
+    assert!(policy.verdict(&get, T + 3660) == Verdict::Stale);
+    // A Date in the 304 counts.
+    let dated: [Field<'_>; 1] = [(b"Date", b"Sun, 06 Nov 1994 09:49:37 GMT")];
+    assert!(policy.freshen(&get, &Response::new(304, b"", &dated), T + 3610, T + 3610) && policy.age(T + 3610) == 10);
+}
+
+#[partial]
+#[test]
+fn section_5_1_the_first_age_counts() {
+    let age = |fields: &[Field<'_>]| policy_of(200, fields).unwrap().age(T);
+    assert!(age(&[(b"Age", b"5, 7")]) == 5 && age(&[(b"Age", b"5"), (b"age", b"7")]) == 5);
+    assert!(age(&[(b"Age", b"x, 7")]) == 0 && age(&[(b"Age", b"-1")]) == 0);
+}
+
+#[partial]
+#[test]
+fn section_5_2_a_quote_that_is_never_closed_hides_nothing() {
+    assert!(!is_stored(200, &control(b"x=\"a, no-store")));
+    assert!(!is_stored(200, &control(b"x=\"a, b\", y=\"c, max-age=60, no-store")));
+    assert!(!is_stored(200, &control(b"x=\"a\\\", no-store")));
+    // The commas before it, in a string that is closed, separate nothing.
+    assert!(is_stored(200, &control(b"x=\"a, no-store, b\" y=\"c, max-age=60")));
+}
+
+#[partial]
+#[test]
+fn section_4_3_4_a_304_to_another_request_changes_nothing() {
+    let mine: [Field<'_>; 1] = [(b"X-A", b"1")];
+    let other: [Field<'_>; 1] = [(b"X-A", b"2")];
+    let request = Request::new(b"GET", &mine);
+    let mut policy = Policy::new(&request, &Response::new(200, b"", &[(b"Vary", b"X-A")]), T, T).unwrap();
+    assert!(!policy.freshen(&Request::new(b"GET", &other), &Response::new(304, b"", &[(b"X-B", b"new")]), T, T));
+    assert!(policy.selects(&request) && !policy.selects(&Request::new(b"GET", &other)) && policy.fields().len() == 1);
+}
+
+#[partial]
+#[test]
+fn section_5_1_a_validated_response_has_no_old_age() {
+    let get = Request::new(b"GET", &[]);
+    let old: [Field<'_>; 1] = [(b"Age", b"50")];
+    // The 304 may not be stored, or has no room.
+    let quiet = control(b"no-store");
+    let long: [Field<'_>; 1] = [(b"X-A", b"too long")];
+    for new in [quiet.as_slice(), &long] {
+        let mut store = Store::new(ENTRY_COST + 1 + 2 + FIELD_COST + 5);
+        assert!(put(&mut store, b"a", &old, b""));
+        assert!(store.freshen(b"a", &get, &Response::new(304, b"", new), T, T).unwrap().fields().len() == 0);
+    }
+    // One that the 304 has itself is served.
+    let mut store = Store::new(1 << 20);
+    assert!(put(&mut store, KEY, &old, b""));
+    assert!(field_of(&store.freshen(KEY, &get, &Response::new(304, b"", &[(b"Age", b"3")]), T, T).unwrap(), b"Age") == [b"3".to_vec()]);
+}
+
+#[partial]
+#[test]
 fn section_5_2_1_a_request_says_how_fresh() {
     let policy = policy_of(200, &control(b"max-age=60")).unwrap();
     let ask = |asked: &[u8], after: u64| verdict_of(&policy, asked, T + after);

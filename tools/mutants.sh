@@ -58,11 +58,17 @@ mutant hop-named section_3_1_fields_for_one_connection_are_not_stored policy.rt 
 mutant hop-known section_3_1_fields_for_one_connection_are_not_stored policy.rt 'same(name, b"Upgrade") ||' ''
 mutant update-length section_3_2_a_304_replaces_fields_but_not_the_length policy.rt 'if !is_length(&field.0) {' 'if true {'
 mutant update-case section_3_2_a_304_replaces_fields_but_not_the_length fields.rt 'if lower(a[i]) != lower(b[i])' 'if a[i] != b[i]'
-mutant update-age section_3_2_a_304_replaces_fields_but_not_the_length policy.rt '&& !same(&field.0, b"Age")' ''
+mutant update-age section_3_2_a_304_replaces_fields_but_not_the_length policy.rt 'same(&field.0, b"Age") ||' ''
+mutant update-date section_4_2_3_after_a_304_without_a_date_the_age_counts_from_its_receipt policy.rt '|| same(&field.0, b"Date")' ''
+mutant other-request section_4_3_4_a_304_to_another_request_changes_nothing policy.rt '!self.selects(request) || !self.is_validated_by' '!self.is_validated_by'
 
 # Serving.
 mutant latest section_4_of_several_responses_the_latest_is_served store.rt 'found.is_none() || entry.policy.date() > latest' 'found.is_none()'
-mutant age-twice section_4_a_response_is_served_with_its_present_age store.rt 'self.age.is_none() || !same(&field.0, b"Age")' 'true'
+mutant age-twice section_4_a_response_is_served_with_its_present_age store.rt 'keeps_age || !same(&field.0, b"Age")' 'true'
+mutant age-old-room section_5_1_a_validated_response_has_no_old_age store.rt '_ => (entry, Age::Absent),' '_ => (entry, Age::OfThe304),'
+mutant age-old-no-store section_5_1_a_validated_response_has_no_old_age store.rt 'None => (entry, Age::Absent),' 'None => (entry, Age::OfThe304),'
+mutant age-of-304 section_5_1_a_validated_response_has_no_old_age store.rt '(Entry { key, policy, reason, body, cost }, Age::OfThe304)' '(Entry { key, policy, reason, body, cost }, Age::Absent)'
+mutant age-first section_5_1_the_first_age_counts policy.rt 'list(&text).first()' 'list(&text).last()'
 mutant age-digits section_4_a_response_is_served_with_its_present_age fields.rt 'digits[digits.len() - 1 - k]' 'digits[k]'
 mutant other-key section_4_a_response_is_served_with_its_present_age store.rt 'let is_wanted = entry.key.as_slice() == key &&' 'let is_wanted ='
 mutant vary-absent section_4_1_vary_chooses_by_the_fields_of_the_request policy.rt '(None, None) => true,
@@ -102,6 +108,8 @@ mutant safe-options section_4_4_an_unsafe_request_drops_what_is_stored fields.rt
 
 # Directives.
 mutant quoted-comma section_5_2_a_quoted_comma_separates_nothing fields.rt "if b == b',' && !is_quoted {" "if b == b',' {"
+mutant quote-open section_5_2_a_quote_that_is_never_closed_hides_nothing fields.rt "if current[i] == b',' && i > opened {" 'if false {'
+mutant quote-start section_5_2_a_quote_that_is_never_closed_hides_nothing fields.rt "if current[i] == b',' && i > opened {" "if current[i] == b',' {"
 mutant quoted-escape section_5_2_a_quoted_comma_separates_nothing fields.rt "is_quoted && b == b'\\\\'" 'false'
 mutant directive-case section_5_2_a_quoted_comma_separates_nothing fields.rt 'name.push(lower(b));' 'name.push(b);'
 mutant asked-age section_5_2_1_a_request_says_how_fresh policy.rt 'age > most.unwrap_or(0)' 'age >= most.unwrap_or(0)'

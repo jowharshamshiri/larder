@@ -100,7 +100,7 @@ these rules.
 | `selects` | Whether the request is a GET that has what the first one had in the fields that Vary names | 4.1 |
 | `verdict` | Whether the request may be served the response now | 4.2, 5.2 |
 | `conditions` | If-None-Match and If-Modified-Since, as far as the response has an ETag and a Last-Modified | 4.3.1 |
-| `Policy::freshen` | Takes the 304 that answers a request with these conditions. Its fields replace those of the same names, but for Content-Length | 3.2, 4.3.4 |
+| `Policy::freshen` | Takes the 304 that answers a request with these conditions. Its fields replace those of the same names, but for Content-Length; the old Age and Date go | 3.2, 4.3.4 |
 | `Store::lookup` | The latest response under the key that the request selects, with its present Age | 4 |
 | `Store::store` | Stores a response in place of what the request would have found. After a POST or another unsafe request that was no error, it drops all under the key | 3, 4.4 |
 | `Store::freshen` | Does the same as `Policy::freshen` for the latest response that the 304 fits, and gives it | 4.3.4 |
@@ -123,7 +123,8 @@ these rules.
   Proxy-Authenticate, Proxy-Authentication-Info and Proxy-Authorization (section 3.1).
 - **Times** are seconds since 1970-01-01 00:00 UTC, which the caller gives. They may come in any order: a time before one that it
   should follow counts as the same time, and sums stop at the largest `u64`.
-- **There are no errors.** A header that cannot be read counts as absent or as stale, as RFC 9111 says.
+- **There are no errors.** A header that cannot be read counts as absent or as stale, as RFC 9111 says. After a quote that is never closed,
+  commas separate as they do elsewhere, so that a no-store behind it counts.
 
 ## Limits
 
@@ -156,8 +157,12 @@ RFC 9111 (June 2022), for a private cache. Where the RFC leaves a choice, or the
 - A 304 without ETag and Last-Modified updates the stored response that the request selects even if that has one of them, since servers do
   omit them and the request carried that response's conditions. Section 4.3.4 names only a stored response without. If the
   request selects several, such a 304 updates none.
+- A 304 with a strong ETag also updates a stored response that has no ETag, if their Last-Modified are the same. Section 4.3.4 asks for the same
+  strong ETag.
+- A response without a Date counts as made when it was received. RFC 9110, section 6.6.1, also asks a cache to add that Date to it: larder leaves the
+  field to the caller, who has the clock.
 - A HEAD is not answered from a stored GET, and does not freshen one (section 4.3.5).
-- A response's `Pragma` has no meaning.
+- `Pragma` is not read, neither a response's nor a request's.
 
 ## What it does not do
 
