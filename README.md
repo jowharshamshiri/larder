@@ -137,7 +137,7 @@ these rules.
 
 ## What is proved
 
-`rack build` checks these claims, with Rattle toolchain 0.3.58.
+`rack build` checks these claims, with Rattle toolchain 0.27.376.
 
 - **Total:** every function ends, does not panic and stays in bounds, whatever it is given, and does nothing beside its result but allocate.
 - **Within the limit:** whatever is done to a `Store`, what it holds costs at most the limit that it was made with. `specs/Costs.antt` defines the

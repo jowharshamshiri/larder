@@ -11,7 +11,7 @@
 //! The can reads no clock: times are seconds since 1970-01-01 00:00 UTC, and the caller gives them, in any order. Every
 //! function ends, does not panic and stays in bounds, and a `Store` never holds more than its limit.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-macos")]
 #![total]
 
 mod fields;

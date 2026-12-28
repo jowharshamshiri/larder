@@ -3,11 +3,11 @@
 
 module(name = "can.larder")
 
-bazel_dep(name = "rattle", version = "0.3.58")
+bazel_dep(name = "rattle", version = "0.27.376")
 local_path_override(
     module_name = "rattle",
     path = ".rack/toolchain/rattle",
 )
 
-bazel_dep(name = "can.almanac", version = "0.2.49", repo_name = "almanac")
-# rack-generated sha256:144ad70bf9373c6e5482e7fd27002730f376648b0ba353b1c184687a9c70cf7d
+bazel_dep(name = "can.almanac", version = "0.3.54", repo_name = "almanac")
+# rack-generated sha256:61dfba4a8f3e4d7b84ec4ab7724ca89cbe9741a28e162e530dcd3f6b4422bcbb

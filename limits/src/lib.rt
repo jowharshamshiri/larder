@@ -4,7 +4,7 @@
 //! A crate that proves of itself that it does nothing but allocate (`specs/Allows.antt`), and calls all of larder. Its proof
 //! fails if larder does not say the same of its own functions.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-macos")]
 #![total]
 
 use larder::{ENTRY_COST, FIELD_COST, Lookup, MAX_FIELDS, MAX_NAMES, Policy, Request, Response, Store, Verdict};
